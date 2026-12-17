@@ -28,12 +28,19 @@
  * NOT FOR END USERS!!!!!
  */
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <stdio.h>
+#include <dirent.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #include <time.h>
 
@@ -84,7 +91,7 @@ int write_record(
 	int out_fd,
 	void *buf,
 	int buf_len,
-	char *desc)
+	const char *desc)
 {
 	struct log_header lh = {
 		.l_len = buf_len,
@@ -261,70 +268,172 @@ int export_logfile(char *in_filename, char *out_dirname)
 	}
 }
 
+struct name_list {
+	char **names;
+	int count;
+	int cap;
+};
+
+static
+int name_list_add(struct name_list *list, const char *name)
+{
+	char **new_names;
+	char *copy;
+	int new_cap;
+
+	if (list->count >= list->cap) {
+		new_cap = list->cap ? list->cap * 2 : 64;
+		new_names = realloc(list->names, new_cap * sizeof(char *));
+		if (!new_names)
+			return -ENOMEM;
+		list->names = new_names;
+		list->cap = new_cap;
+	}
+	copy = malloc(strlen(name) + 1);
+	if (!copy)
+		return -ENOMEM;
+	strcpy(copy, name);
+	list->names[list->count++] = copy;
+	return 0;
+}
+
+static
+void name_list_free(struct name_list *list)
+{
+	int i;
+
+	for (i = 0; i < list->count; i++)
+		free(list->names[i]);
+	free(list->names);
+	list->names = NULL;
+	list->count = 0;
+	list->cap = 0;
+}
+
+static
+int name_list_cmp(const void *a, const void *b)
+{
+	const char * const *sa = a;
+	const char * const *sb = b;
+
+	return strcmp(*sa, *sb);
+}
+
+static
+bool is_record_name(const char *name)
+{
+	size_t len = strlen(name);
+
+	if (len < 2)
+		return false;
+	return name[0] >= '0' && name[0] <= '9' &&
+	       name[len - 1] >= '0' && name[len - 1] <= '9';
+}
+
+static
+int collect_record_files(const char *dirname, struct name_list *list)
+{
+	DIR *dir;
+	struct dirent *entry;
+
+	dir = opendir(dirname);
+	if (!dir) {
+		MARS_ERR("cannot open directory '%s', errno = %d\n", dirname, errno);
+		return 0;
+	}
+	while ((entry = readdir(dir))) {
+		char path[PATH_MAX];
+		struct stat st;
+		int len;
+		int status;
+
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		len = snprintf(path, sizeof(path), "%s/%s", dirname, entry->d_name);
+		if (len < 0 || (size_t)len >= sizeof(path)) {
+			MARS_ERR("path too long below '%s'\n", dirname);
+			continue;
+		}
+		if (lstat(path, &st) < 0) {
+			MARS_ERR("cannot stat '%s', errno = %d\n", path, errno);
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			status = collect_record_files(path, list);
+			if (status < 0) {
+				closedir(dir);
+				return status;
+			}
+		} else if (S_ISREG(st.st_mode) && is_record_name(entry->d_name)) {
+			status = name_list_add(list, path);
+			if (status < 0) {
+				closedir(dir);
+				return status;
+			}
+		}
+	}
+	closedir(dir);
+	return 0;
+}
+
 static
 int import_logfile(char *in_dirname, char *out_filename)
 {
 	char buf[4096 * 8];
-	char cmd[256];
+	struct name_list names = {};
 	int out_fd;
-	FILE *names;
+	int status;
+	int i;
 
-	snprintf(cmd, sizeof(cmd), "find '%s' -type f -name '[0-9]*[0-9]' | sort -n", in_dirname);
-
-	names = popen(cmd, "r");
-	if (!names) {
-		MARS_ERR("cannot popen command '%s', errno = %d\n", cmd, errno);
-		return -errno;
-	}
+	status = collect_record_files(in_dirname, &names);
+	if (status < 0)
+		goto done;
+	if (names.count > 1)
+		qsort(names.names, names.count, sizeof(names.names[0]),
+		      name_list_cmp);
 
 	out_fd = creat(out_filename, 0600);
 	if (out_fd < 0) {
 		MARS_ERR("cannot open output file '%s', errno = %d\n", out_filename, errno);
-		return -errno;
+		status = -errno;
+		goto done;
 	}
 
-	for (;;) {
-		char path[1024];
-		int len;
+	for (i = 0; i < names.count; i++) {
+		const char *path = names.names[i];
 		int in_fd;
-		int status;
-
-		if (!fgets(path, sizeof(path), names)) {
-			break;
-		}
-		// chomp the terminating \n
-		len = strlen(path);
-		if (len <= 1)
-			continue;
-		if (path[len-1] == '\n')
-			path[len-1] = '\0';
+		int len;
 
 		in_fd = open(path, O_RDONLY);
 		if (in_fd < 0) {
 			MARS_ERR("cannot open input file '%s', errno = %d\n", path, errno);
-			return -errno;
+			status = -errno;
+			break;
 		}
 
-		status = read(in_fd, buf, sizeof(buf));
-		if (status < 0) {
-			MARS_ERR("cannot read from input file '%s', errno = %d\n", path, errno);
-			return -errno;
-		}
+		len = read(in_fd, buf, sizeof(buf));
 		close(in_fd);
-		if (status >= sizeof(buf)) {
+		if (len < 0) {
+			MARS_ERR("cannot read from input file '%s', errno = %d\n", path, errno);
+			status = -errno;
+			break;
+		}
+		if ((size_t)len >= sizeof(buf)) {
 			MARS_ERR("input file '%s' contains a too long record\n", path);
-			return -EINVAL;
+			status = -EINVAL;
+			break;
 		}
 
-		printf("record '%s' len = %d\n", path, status);
-		status = write_record(out_fd, buf, status, path);
+		printf("record '%s' len = %d\n", path, len);
+		status = write_record(out_fd, buf, len, path);
 		if (status < 0)
 			break;
 	}
 
 	close(out_fd);
-	pclose(names);
-	return 0;
+ done:
+	name_list_free(&names);
+	return status;
 }
 
 int main(int argc, char *argv[])
