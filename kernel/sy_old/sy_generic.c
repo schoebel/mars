@@ -677,6 +677,7 @@ int mars_symlink(const char *oldpath, const char *newpath,
 		memcpy(&times[0], stamp, sizeof(times[0]));
 	else
 		get_lamport(NULL, &times[0]);
+	protect_lamport_time(&times[0]);
 	
 #ifdef CONFIG_MARS_DEBUG
 	while (mars_hang_mode & 4)
@@ -691,7 +692,7 @@ int mars_symlink(const char *oldpath, const char *newpath,
 	/* When ordered, obey the Lamport condition.
 	 */
 	if (ordered && status >= 0 && stamp &&
-	    lamport_time_compare(&stat.mtime, stamp) > 0) {
+	    lamport_time_compare(&stat.mtime, &times[0]) > 0) {
 		struct lamport_time real_now;
 
 		/* Illegal old link stamps are disobeyed, when

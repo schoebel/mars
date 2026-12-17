@@ -72,6 +72,21 @@ struct lamport_clock {
 	struct lamport_time lamport_stamp;
 };
 
+/* Check for a syntactically valid timestamp before trusting values
+ * received from other peers or external sources.
+ */
+static inline
+bool lamport_time_is_valid(const struct lamport_time *t)
+{
+	if (!t)
+		return false;
+	if (t->tv_sec < 0)
+		return false;
+	if (t->tv_nsec < 0 || t->tv_nsec >= 1000000000L)
+		return false;
+	return true;
+}
+
 extern struct lamport_clock global_lamport;
 
 /* Protect against illegal values, e.g. from currupt filesystems etc.
