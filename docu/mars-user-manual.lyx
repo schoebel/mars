@@ -32668,14 +32668,6 @@ man systemd.unit
 \family default
 ) can be installed into one of the following directories: 
 \family typewriter
-./systemd-templates
-\family default
-, 
-\family typewriter
-$HOME/.marsadm/systemd-templates/
-\family default
-, 
-\family typewriter
 /etc/marsadm/systemd-templates/
 \family default
 , 
@@ -37764,20 +37756,15 @@ in order to additionally get some primitive macros which could be customized
 \end_layout
 
 \begin_layout Standard
-Any modfied or new macro file should be placed either into the current working
- directory 
-\family typewriter
-./
-\family default
- , or into 
-\family typewriter
-$HOME/.marsadm/
-\family default
- , or into 
+Any modified or new macro file should be placed into 
 \family typewriter
 /etc/marsadm/
 \family default
- .
+ (or another absolute directory listed in the 
+\family typewriter
+MARS_PATH
+\family default
+ environment variable).
  They will be searched in this order, and the first match will win.
  When no macro file is found, the built-in version will be used if it exists.
  This way, you may override builtin macros.
@@ -37786,7 +37773,7 @@ $HOME/.marsadm/
 \begin_layout Standard
 Example: if you have a file 
 \family typewriter
-./mymacro.tpl
+/etc/marsadm/mymacro.tpl
 \family default
  you just need to say 
 \family typewriter

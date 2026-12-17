@@ -51,20 +51,37 @@ my $thresh_logfiles = 10;
 my $thresh_logsize = 5; # GB
 my $dry_run = 0;
 
-# All paths should be overridable from outside
-my $etc_marsadm = $ENV{ETC_MARSADM} ?
+# All paths should be overridable from outside.
+# Only absolute paths without "." or ".." components are accepted, so a
+# relative MARS_PATH entry or the current directory can never be used to
+# inject hooks, macros or systemd templates when running as root.
+sub _is_safe_abs_dir {
+  my ($dir) = @_;
+  return 0 unless defined($dir) && $dir ne "";
+  return 0 unless $dir =~ m{^/};
+  return 0 if $dir eq "/";
+  return 0 if $dir =~ m{(?:^/)\.{1,2}(?:/|$)};
+  return 0 if $dir =~ m{/\.{1,2}(?:/|$)};
+  return 1;
+}
+
+my $etc_marsadm = _is_safe_abs_dir($ENV{ETC_MARSADM}) ?
   $ENV{ETC_MARSADM} :
   "/etc/marsadm";
 
-my @MARS_PATH = $ENV{MARS_PATH} ?
-  split(/:/, $ENV{MARS_PATH}) :
-  (
-   ".",
-   defined($ENV{HOME}) ? "$ENV{HOME}/.marsadm" : "",
+my @MARS_PATH;
+if (defined($ENV{MARS_PATH}) && $ENV{MARS_PATH} ne "") {
+  foreach my $dir (split(/:/, $ENV{MARS_PATH})) {
+    next unless _is_safe_abs_dir($dir);
+    push @MARS_PATH, $dir;
+  }
+} else {
+  @MARS_PATH = (
    $etc_marsadm,
    "/usr/lib/marsadm",
    "/usr/local/lib/marsadm",
   );
+}
 
 ##################################################################
 
@@ -403,11 +420,13 @@ sub device_exists {
 # external hook scripts
 
 sub _try_exec {
-  my ($path, $cmd, $args, $abort) = @_;
+  my ($path, $cmd, $args_ref, $abort) = @_;
   return unless -x $path;
+  my $args = join(" ", @$args_ref);
   lprint "RUNNING HOOK $path $cmd $args\n" if $verbose;
   unless ($dry_run) {
-    my $status = system("$path $cmd $args");
+    # Use list form so hook arguments are never interpreted by a shell.
+    my $status = system($path, $cmd, @$args_ref);
     lprint "HOOK status=$status\n" if $verbose;
     if ($status) {
       lwarn "HOOK $path $cmd $args\nFAILURE $status\n";
@@ -417,11 +436,11 @@ sub _try_exec {
 }
 
 sub _try_exec_dir {
-  my ($subdir, $cmd, $args, $abort) = @_;
+  my ($subdir, $cmd, $args_ref, $abort) = @_;
   return unless -d $subdir;
   foreach my $sub_path (lamport_glob("$subdir/*")) {
     next if $sub_path =~ m:~$:;
-    _try_exec($sub_path, $cmd, $args, $abort);
+    _try_exec($sub_path, $cmd, $args_ref, $abort);
   }
 }
 
@@ -429,15 +448,15 @@ sub call_hook {
   my $abort = shift;
   my $type = shift;
   my $cmd = shift;
-  my $args = join(" ", @_);
+  my @args = @_;
 
   my $pattern = "hook-$type";
   foreach my $dir (@MARS_PATH) {
     -d $dir || next;
-    _try_exec("$dir/$pattern-$cmd", $cmd, $args, $abort);
-    _try_exec("$dir/$pattern", $cmd, $args, $abort);
-    _try_exec_dir("$dir/$pattern-$cmd.d", $cmd, $args, $abort);
-    _try_exec_dir("$dir/$pattern.d", $cmd, $args, $abort);
+    _try_exec("$dir/$pattern-$cmd", $cmd, \@args, $abort);
+    _try_exec("$dir/$pattern", $cmd, \@args, $abort);
+    _try_exec_dir("$dir/$pattern-$cmd.d", $cmd, \@args, $abort);
+    _try_exec_dir("$dir/$pattern.d", $cmd, \@args, $abort);
   }
 }
 
@@ -9526,6 +9545,12 @@ sub get_macro {
     my $orig = $macro;
     $macro = ""; # consume once
     return $orig;
+  }
+  # Never allow macro names to escape the configured macro directories.
+  my $name = defined($cmd) ? $cmd : "";
+  if ($name eq "" || $name =~ m{/|\\|\.\.|^\.}) {
+    ldie "invalid macro name '$name'\n" unless defined($tolerate);
+    return "";
   }
   foreach my $path (@MARS_PATH) {
     my $file = "$path/$cmd.tpl";
