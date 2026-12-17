@@ -1015,7 +1015,9 @@ int _make_recver_cache(struct mars_desc_cache *mc, const struct meta *meta, int 
 			struct mars_desc_item *mi = ((struct mars_desc_item*)(mc + 1)) + i;
 			if (meta->field_type == mi->field_type &&
 			    !strcmp(tmp, mi->field_name)) {
+				/* Only local metadata defines layout and size */
 				mi->field_recver_offset = offset + meta->field_offset;
+				mi->field_size = meta->field_size;
 				if (meta->field_type == FIELD_SUB) {
 					int sub_count = _make_recver_cache(mc, meta->field_ref, mi->field_recver_offset, tmp);
 					if (unlikely(sub_count <= 0)) {
@@ -1039,10 +1041,51 @@ int _make_recver_cache(struct mars_desc_cache *mc, const struct meta *meta, int 
 }
 
 static
+int validate_recver_cache(const struct mars_desc_cache *mc, int meta_len)
+{
+	size_t min_len;
+	int i;
+
+	if (unlikely(meta_len < (int)sizeof(*mc)))
+		return -EMSGSIZE;
+	if (unlikely(mc->cache_items < 0))
+		return -EPROTO;
+	if (unlikely((size_t)mc->cache_items >
+		     (PAGE_SIZE - sizeof(*mc)) / sizeof(struct mars_desc_item)))
+		return -EOVERFLOW;
+	min_len = sizeof(*mc) +
+		(size_t)mc->cache_items * sizeof(struct mars_desc_item);
+	if (unlikely((size_t)meta_len < min_len))
+		return -EMSGSIZE;
+
+	for (i = 0; i < mc->cache_items; i++) {
+		const struct mars_desc_item *mi =
+			((const struct mars_desc_item *)(mc + 1)) + i;
+
+		if (unlikely(!memchr(mi->field_name, '\0', MAX_FIELD_LEN))) {
+			MARS_WRN("cache item %d has unterminated field_name\n", i);
+			return -EPROTO;
+		}
+	}
+	return 0;
+}
+
+static
 int make_recver_cache(struct mars_desc_cache *mc, const struct meta *meta)
 {
 	int count;
 	int i;
+
+	/* Never trust offsets from the network. Reset everything first,
+	 * so only items matching the local meta can ever be used for
+	 * writes in _desc_recv_item(). Unknown or duplicate items stay
+	 * disabled and are skipped.
+	 */
+	for (i = 0; i < mc->cache_items; i++) {
+		struct mars_desc_item *mi = ((struct mars_desc_item*)(mc + 1)) + i;
+
+		mi->field_recver_offset = -1;
+	}
 
 	mc->cache_recver_cookie = (u64)meta;
 	count = _make_recver_cache(mc, meta, 0, "");
@@ -1357,6 +1400,14 @@ int desc_recv_struct(struct mars_socket *msock, void *data, const struct meta *m
 		status = mars_recv_raw(msock, mc, header.h_meta_len, header.h_meta_len);
 		MARS_IO("#%d got mc=%px h_meta_len=%d status=%d\n", msock->s_debug_nr, mc, header.h_meta_len, status);
 		if (unlikely(status < 0)) {
+			brick_block_free(mc, PAGE_SIZE);
+			goto err;
+		}
+
+		status = validate_recver_cache(mc, header.h_meta_len);
+		if (unlikely(status < 0)) {
+			MARS_WRN("#%d called from line %d bad meta cache, status = %d\n",
+				 msock->s_debug_nr, line, status);
 			brick_block_free(mc, PAGE_SIZE);
 			goto err;
 		}
