@@ -31,6 +31,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/string.h>
+#include <linux/stat.h>
 
 #include "brick_wait.h"
 
@@ -424,6 +425,93 @@ void _stop_bio(struct server_brick *brick, struct mars_brick *bio_brick)
 	}
 }
 
+#define MARS_PUSH_PATH_MAX 4096
+
+/* Check that a path has no empty, "." or ".." components.
+ * This is purely lexical; the parent chain of the destination is
+ * checked separately to reject symlinked directories.
+ */
+static
+bool push_path_components_ok(const char *path)
+{
+	size_t len;
+	const char *p;
+
+	if (!path)
+		return false;
+	len = strlen(path);
+	if (!len || len >= MARS_PUSH_PATH_MAX)
+		return false;
+	p = path;
+	if (*p == '/')
+		p++;
+	if (!*p || path[len - 1] == '/')
+		return false;
+	while (*p) {
+		const char *start = p;
+		size_t comp_len;
+
+		while (*p && *p != '/')
+			p++;
+		comp_len = p - start;
+		if (!comp_len)
+			return false;
+		if (comp_len == 1 && start[0] == '.')
+			return false;
+		if (comp_len == 2 && start[0] == '.' && start[1] == '.')
+			return false;
+		if (*p == '/')
+			p++;
+	}
+	return true;
+}
+
+/* Ensure every existing directory component of the destination's
+ * parent chain below /mars is a real directory and not a symlink.
+ * Missing directories will be created as real directories by
+ * ordered_symlink().
+ */
+static
+bool push_dest_parents_ok(const char *dest)
+{
+	char buf[MARS_PUSH_PATH_MAX];
+	struct kstat st;
+	char *slash;
+	char *p;
+
+	if (!dest || strlen(dest) >= sizeof(buf))
+		return false;
+	snprintf(buf, sizeof(buf), "%s", dest);
+	slash = strrchr(buf, '/');
+	if (!slash || slash == buf)
+		return false;
+	*slash = '\0';
+	for (p = buf + 1; ; p++) {
+		if (*p == '/' || *p == '\0') {
+			char saved = *p;
+			int status;
+
+			*p = '\0';
+			status = mars_stat(buf, &st, true);
+			*p = saved;
+			if (status >= 0) {
+				if (!S_ISDIR(st.mode))
+					return false;
+			} else if (status == -ENOENT) {
+				/* /mars itself must always exist */
+				if (!strcmp(buf, "/mars"))
+					return false;
+				return true;
+			} else {
+				return false;
+			}
+		}
+		if (!*p)
+			break;
+	}
+	return true;
+}
+
 static
 bool server_check_switch(struct server_brick *brick, const char *path)
 {
@@ -773,11 +861,16 @@ int handler_thread(void *data)
 			status = 0;
 			if (unlikely(!cmd.cmd_str1 || !cmd.cmd_str2))
 				break;
-			/* Confine to /mars/ and /dev/ */
+			/* Confine to /mars/ and /dev/, and reject any
+			 * path traversal or symlinked destination parent.
+			 */
 			if (unlikely(strncmp(cmd.cmd_str2, "/mars/", 6) ||
 				     (cmd.cmd_str1[0] == '/' &&
 				      strncmp(cmd.cmd_str1, "/mars/", 6) &&
-				      strncmp(cmd.cmd_str1, "/dev/", 5)))) {
+				      strncmp(cmd.cmd_str1, "/dev/", 5)) ||
+				     !push_path_components_ok(cmd.cmd_str1) ||
+				     !push_path_components_ok(cmd.cmd_str2) ||
+				     !push_dest_parents_ok(cmd.cmd_str2))) {
 				MARS_ERR("Invalid push attempt '%s' -> '%s'\n",
 					 cmd.cmd_str2,
 					 cmd.cmd_str1);
