@@ -79,8 +79,8 @@ my $logger = "/usr/bin/logger";
 sub llog {
   my ($text) = @_;
   if ($notify) {
-    $text =~ s/"/\\"/g;
-    system("$logger -t marsadm \"$notify $text\"");
+    # Use list form to avoid any shell interpretation of $text.
+    system($logger, "-t", "marsadm", "$notify $text");
   }
 }
 
@@ -182,8 +182,10 @@ sub safe_touch {
     my $val = readlink($path);
     return 0 if $val eq ".deleted";
     # Perl doesn't seem to support AT_SYMLINK_NOFOLLOW
-    my $opt = $stamp ? "-d \"\@$stamp\"" : "";
-    my $status = system("touch -h $opt \"$path\"");
+    my @cmd = ("touch", "-h");
+    push @cmd, ("-d", "\@$stamp") if $stamp;
+    push @cmd, $path;
+    my $status = system(@cmd);
     # additional systemd-trigger when relevant
     if ($path =~ m:/(primary|systemd):p) {
       my $trig_path = "$PREMATCH/systemd-trigger";
@@ -386,7 +388,13 @@ sub device_exists {
       $val = (-b $name) ? 1 : 0;
       my $pre_txt = "Unexpected fallback result: device '$name' is";
       if ($val) {
-	my $ls = `ls -ld $name`;
+	my $ls = "";
+	if (open(my $ls_fh, "-|", "/bin/ls", "-ld", "--", $name)) {
+	  local $/;
+	  $ls = <$ls_fh>;
+	  close($ls_fh);
+	}
+	$ls = "" unless defined($ls);
 	lwarn "$pre_txt present as $ls\n";
       } else {
 	lwarn "$pre_txt NOT locally present\n";
@@ -846,7 +854,8 @@ sub _scan_caches {
 }
 
 sub _reset_resources {
-  system("rm -rf $cache_dir/*.cache");
+  my @cache_files = glob("$cache_dir/*.cache");
+  system("rm", "-rf", "--", @cache_files) if @cache_files;
   %total_peers = ();
   %file_info = ();
 }
@@ -1199,7 +1208,13 @@ my %failed;
 
 sub _systemd_escape {
   my ($txt) = @_;
-  my $replac = `systemd-escape --path "$txt"`;
+  my $replac = "";
+  if (open(my $fh, "-|", "systemd-escape", "--path", $txt)) {
+    local $/;
+    $replac = <$fh>;
+    close($fh);
+  }
+  $replac = "" unless defined($replac);
   chomp $replac;
   return $replac;
 }
@@ -1443,6 +1458,10 @@ my %generated_units;
 
 sub make_systemd_unit {
   my ($cmd, $res, $target, $force_generate) = @_;
+  if (!is_safe_unit_name($target)) {
+    lwarn "Refusing unsafe systemd target unit name '$target'\n";
+    return 0;
+  }
   return 0 if $predefined_unit{$target};
   # dynamic programming
   $res = "" unless defined($res);
@@ -1621,6 +1640,10 @@ sub systemd_exists {
   my ($unit_list) = @_;
   return 0 unless _systemd_enabled();
   foreach my $unit (split(/ +/, $unit_list)) {
+    if (!is_safe_unit_name($unit)) {
+      lwarn "Ignoring unsafe systemd unit name '$unit'\n";
+      return 0;
+    }
     my $check_cmd = "list-unit-files \"$unit\" | wc -l";
     my $count = `$systemctl $check_cmd`;
     if (!defined($count) || !$count || $count <= 0) {
@@ -1635,6 +1658,10 @@ sub systemd_unit_enabled {
   my ($unit_list) = @_;
   return 1 unless _systemd_enabled();
   foreach my $unit (split(/ +/, $unit_list)) {
+    if (!is_safe_unit_name($unit)) {
+      lwarn "Ignoring unsafe systemd unit name '$unit'\n";
+      return 1;
+    }
     # .script is assumed as always enabled
     next if $unit =~ m/\.script$/;
     my $check_cmd = "is-enabled '$unit' > /dev/null 2>&1";
@@ -1707,6 +1734,10 @@ sub _systemd_op_wait {
 sub _systemd_op {
   my ($op, $unit, $do_fork) = @_;
   return 0 unless _systemd_enabled();
+  if (!is_safe_unit_name($unit)) {
+    lwarn "Refusing unsafe systemd unit name '$unit'\n";
+    return 1;
+  }
   my $has_forked = 0;
   if ($do_fork && !$child_prefix && $op =~ m/start|stop/) {
     my $pid = fork();
@@ -1734,11 +1765,11 @@ sub _systemd_op {
       last;
     }
     $dir .= "/" if $dir;
-    my $cmd = "'$dir$unit' $op";
-    lprint "--- running script: '$cmd'\n";
-    $status = system($cmd);
+    my $script = "$dir$unit";
+    lprint "--- running script: '$script' $op\n";
+    $status = system($script, $op);
     if ($status) {
-      lwarn "script '$cmd' failed, status=$status\n";
+      lwarn "script '$script' failed, status=$status\n";
     } else {
       lprint "--- script status=$status\n";
     }
@@ -1827,6 +1858,10 @@ sub __systemd_activate_want {
   my $unit = get_link($unit_path, 2);
   if (!$unit) {
     lprint "Nothing to (de)activate: $unit_path does not exist\n" if $verbose;
+    return 0;
+  }
+  if (!is_safe_unit_list($unit)) {
+    lwarn "Ignoring invalid systemd unit list '$unit' from '$unit_path'\n";
     return 0;
   }
   my $ctl_cmd = "show \"$unit\"";
@@ -2171,6 +2206,14 @@ sub _get_systemd_unit {
   my $unit_stop_path  = "$mars/resource-$res/systemd-stop-unit";
   my $start_unit = get_link($unit_start_path, 2);
   my $stop_unit  = get_link($unit_stop_path,  2);
+  if ($start_unit && !is_safe_unit_name($start_unit)) {
+    lwarn "Ignoring invalid start unit '$start_unit'\n";
+    $start_unit = "";
+  }
+  if ($stop_unit && !is_safe_unit_name($stop_unit)) {
+    lwarn "Ignoring invalid stop unit '$stop_unit'\n";
+    $stop_unit = "";
+  }
   if (!$start_unit) {
     lprint_stderr "Nothing to show: start unit $unit_start_path does not exist\n" if $verbose;
     return "";
@@ -2404,7 +2447,7 @@ sub finish_links {
     my $target = readlink($link_tmp);
     next unless defined($target);
     my $this_timestamp = $timestamp;
-    unless (system("touch -h -d \"\@$this_timestamp\" $link_tmp") == 0) {
+    unless (system("touch", "-h", "-d", "\@$this_timestamp", $link_tmp) == 0) {
       lwarn "cannot set mtime on symlink '$link_tmp'\n";
     }
     if ($dry_run) {
@@ -3076,7 +3119,10 @@ sub _get_mars_size {
   my ($cmd, $res) = @_;
   my $dev_name = get_link("$mars/resource-$res/device-$host");
   my $info = "/sys/devices/virtual/block/mars!$dev_name/size";
-  return `cat $info` * 512;
+  open(my $fh, "<", $info) or return 0;
+  my $val = <$fh>;
+  close($fh);
+  return (defined($val) ? $val : 0) * 512;
 }
 
 sub check_sizes {
@@ -3302,11 +3348,9 @@ sub check_todo {
 
 sub _run_compensation {
   my ($compensation) = @_;
-  if (defined($compensation)) {
-    my $txt = $compensation;
-    $txt =~ s/\n/\\n/mg;
-    lprint "Running compensation action '$txt'\n";
-    eval $compensation;
+  if (defined($compensation) && ref($compensation) eq "CODE") {
+    lprint "Running compensation action\n";
+    eval { $compensation->(); };
   }
 }
 
@@ -3330,15 +3374,20 @@ sub check_status {
       lprint "at $peer: $wait_msg actual '$key' == '$val'...\n";
       ldie "Cannot execute $cmd on resource $res: actual '$key_msg' must be $val_msg. $action_msg Also ensure that your command _can_ succeed.\n" if !$wait;
     }
-    if (defined($action) && $action && $rounds > 1) {
-      lprint "Action: $action\n" if $verbose > 2;
+    if (defined($action) && ref($action) eq "CODE" && $rounds > 1) {
+      lprint "Action: running handover hook\n" if $verbose > 2;
       my $action_status = 0;
       my $old_error_count = $error_count;
-      eval "$action";
+      eval {
+	$action_status = $action->();
+	1;
+      } or do {
+	$action_status = 1;
+      };
       $error_count = $old_error_count;
       # Tolerate intermediate failures for some time
       if ($action_status && $rounds > $fail_round) {
-	lwarn "failed action $action_status: $action\n";
+	lwarn "failed action status=$action_status\n";
 	_run_compensation($compensation);
 	ldie "Action failure, status=$action_status\n";
       }
@@ -4261,6 +4310,11 @@ sub _get_designated_primary {
     $unchecked = 1;
   }
   my $val = get_link("$mars/resource-$res/primary", $unchecked);
+  if (defined($val) && $val ne "" && $val ne "(none)" &&
+      ($val !~ m/^[A-Za-z0-9_][-A-Za-z0-9_]*$/ || length($val) > 63)) {
+    lwarn "Ignoring invalid designated primary '$val' for resource '$res'\n";
+    $val = "";
+  }
   if (!defined($val) || !$val || $val eq "(none)") {
     if ($fallback_to_old) {
       $val = $old_primary{$res} if defined($old_primary{$res});
@@ -4455,15 +4509,56 @@ sub _trigger {
     return;
   }
   lprint "Trigger '$code'\n" if $verbose;
-  system("(echo -n $code > /proc/sys/mars/trigger) >/dev/null 2>&1");
+  # Write directly to the kernel trigger without invoking a shell:
+  # $code may contain values read from the /mars symlink tree.
+  if (open(my $fh, ">", "/proc/sys/mars/trigger")) {
+    print $fh $code;
+    close($fh);
+  }
 }
 
 # Please do not misuse this.
 # Use it only _exceptionally_ for creation of new memberships & co.
 # Always prefer the PULL PRINCIPLE where possible.
+sub _safe_trigger_token {
+  my ($val) = @_;
+  return 0 unless defined($val) && $val ne "";
+  # The kernel trigger parses whitespace-separated tokens.
+  return 0 if $val =~ m/[\s\x00-\x1f\x7f]/;
+  return 1;
+}
+
+sub is_ipv4 {
+  my ($ip) = @_;
+  return 0 unless defined($ip);
+  return 0 unless $ip =~ m/^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/;
+  for my $oct ($1, $2, $3, $4) {
+    return 0 if $oct > 255;
+  }
+  return 1;
+}
+
+sub is_safe_unit_name {
+  my ($unit) = @_;
+  return 0 unless defined($unit) && $unit ne "";
+  return $unit =~ m/^[A-Za-z0-9_.\@:-]+$/;
+}
+
+sub is_safe_unit_list {
+  my ($list) = @_;
+  return 0 unless defined($list) && $list ne "";
+  my @units = split(/ +/, $list);
+  return 0 unless scalar(@units);
+  foreach my $u (@units) {
+    return 0 unless is_safe_unit_name($u);
+  }
+  return 1;
+}
+
 sub _push_link {
   my ($peer, $src, $dst) = @_;
-  if (!$peer || !$src || !$dst) {
+  if (!$peer || !$src || !$dst ||
+      !_safe_trigger_token($peer) || !_safe_trigger_token($src) || !_safe_trigger_token($dst)) {
     lwarn "Bad push_link args '@_'\n";
     return;
   }
@@ -4478,7 +4573,8 @@ sub _push_link {
 # DTO do not abuse
 sub _push_link_foreign {
   my ($peer, $peer_ip, $src, $dst) = @_;
-  if (!$peer || !$src || !$dst) {
+  if (!$peer || !$src || !$dst ||
+      !_safe_trigger_token($peer) || !_safe_trigger_token($src) || !_safe_trigger_token($dst)) {
     lwarn "Bad push_link args '@_'\n";
     return;
   }
@@ -4487,6 +4583,10 @@ sub _push_link_foreign {
     return;
   }
   $peer_ip = _get_ip($peer) unless $peer_ip;
+  if (!is_ipv4($peer_ip)) {
+    lwarn "Bad push_link IP '$peer_ip' for peer '$peer'\n";
+    return;
+  }
   my $code = "P $peer $peer_ip $src $dst";
   lprint "Pushing link '$dst' -> '$src' to peer '$peer' '$peer_ip'\n" if $verbose;
   _trigger($code);
@@ -4495,11 +4595,16 @@ sub _push_link_foreign {
 sub _push_check {
   my ($peer, $peer_ip, $path) = @_;
   return if $peer eq $real_host;
-  if (!$peer || !$path) {
+  if (!$peer || !$path ||
+      !_safe_trigger_token($peer) || !_safe_trigger_token($path)) {
     lwarn "Bad push_check args '@_'\n";
     return;
   }
   $peer_ip = _get_ip($peer) unless $peer_ip;
+  if (!is_ipv4($peer_ip)) {
+    lwarn "Bad push_check IP '$peer_ip' for peer '$peer'\n";
+    return;
+  }
   my $code = "c $peer $peer_ip $path";
   lprint "Pushing check '$path' to peer '$peer' ip='$peer_ip'\n" if $verbose;
   _trigger($code);
@@ -4507,11 +4612,16 @@ sub _push_check {
 
 sub _push_fetch {
   my ($peer, $peer_ip, $dir_path) = @_;
-  if (!$peer || !$dir_path) {
+  if (!$peer || !$dir_path ||
+      !_safe_trigger_token($peer) || !_safe_trigger_token($dir_path)) {
     lwarn "Bad push_fetch args '@_'\n";
     return;
   }
   $peer_ip = _get_ip($peer) unless $peer_ip;
+  if (!is_ipv4($peer_ip)) {
+    lwarn "Bad push_fetch IP '$peer_ip' for peer '$peer'\n";
+    return;
+  }
   my $code = "f $peer $peer_ip $dir_path";
   lprint "Trigger fetch '$dir_path' from peer '$peer' ip='$peer_ip'\n" if $verbose;
   lprint "$code\n" if $verbose > 1;
@@ -4546,6 +4656,10 @@ sub _get_backup_ip {
   foreach my $backup (sort reverse_cmp lamport_glob($backup_glob)) {
     my $check = get_link($backup, 2);
     if ($check) {
+      if (!is_ipv4($check)) {
+	lwarn "Ignoring invalid backup IP '$check' from '$backup'\n";
+	next;
+      }
       lprint_stderr "Using BACKUP IP '$check' from '$backup'\n" if $verbose;
       $known_ips{$peer} = $check;
       return $check;
@@ -4559,20 +4673,29 @@ sub _get_ip {
   $peer = $host unless $peer;
   check_id($peer);
   # Dynamic programming: this also applies to --ip-$peer=$peer_ip
-  return $known_ips{$peer} if $known_ips{$peer};
+  if (defined($known_ips{$peer})) {
+    return $known_ips{$peer} if is_ipv4($known_ips{$peer});
+    delete $known_ips{$peer};
+  }
   # Normally, everything should be in /mars/ips/ip-*
   my $ip_path = "$mars/ips/ip-$peer";
   if (my $from_link = get_link($ip_path, 2)) {
-    lprint_stderr "Using IP '$from_link' from '$ip_path'\n" if $verbose;
-    $known_ips{$peer} = $from_link;
-    return $from_link;
+    if (is_ipv4($from_link)) {
+      lprint_stderr "Using IP '$from_link' from '$ip_path'\n" if $verbose;
+      $known_ips{$peer} = $from_link;
+      return $from_link;
+    }
+    lwarn "Ignoring invalid IP '$from_link' from '$ip_path'\n";
   }
   # Try any probe data
   my $probe_path = "$mars/probe-$real_host/$mars/ips/ip-$peer";
   if (my $probe_link = get_link($probe_path, 2)) {
-    lprint_stderr "Using PROBE IP '$probe_link' from '$probe_path'\n" if $verbose;
-    $known_ips{$peer} = $probe_link;
-    return $probe_link;
+    if (is_ipv4($probe_link)) {
+      lprint_stderr "Using PROBE IP '$probe_link' from '$probe_path'\n" if $verbose;
+      $known_ips{$peer} = $probe_link;
+      return $probe_link;
+    }
+    lwarn "Ignoring invalid probe IP '$probe_link' from '$probe_path'\n";
   }
   # Try the backups in reverse order
   my $found_backup = _get_backup_ip(@_);
@@ -4589,9 +4712,11 @@ sub _get_ip {
   }
   if ($answer && $answer =~ m/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/) {
     my $addr = $1;
-    lprint_stderr "$type query for '$peer' found IPv4 address '$addr'\n";
-    $known_ips{$peer} = $addr;
-    return $addr;
+    if (is_ipv4($addr)) {
+      lprint_stderr "$type query for '$peer' found IPv4 address '$addr'\n";
+      $known_ips{$peer} = $addr;
+      return $addr;
+    }
   }
   if ($ignore_missing_ip) {
     if ($ignore_missing_ip > 1) {
@@ -4831,8 +4956,10 @@ sub set_link_cmd {
     my $dst = shift || ldie "you did not supply a symlink destination for source '$src'\n";
     ldie "symlink target '$dst' is not an absolute path\n" unless $dst =~ m:^/:;
     check_userspace($dst);
-    my $dir = `dirname "$dst"` or ldie "path '$dst' has no dirname\n";
-    chomp $dir;
+    my $dir = $dst;
+    $dir =~ s:/[^/]*$::;
+    $dir = "/" if $dir eq "";
+    ldie "path '$dst' has no dirname\n" unless defined($dir);
     ldie "directory '$dir' does not exist\n" unless -d $dir;
     set_link($src, $dst);
   }
@@ -5066,7 +5193,7 @@ sub merge_cluster {
     _trigger(3);
   }
   my $probe_dir = "$mars/probe-$real_host";
-  system("rm -rf $probe_dir");
+  system("rm", "-rf", "--", $probe_dir);
   my $new_mars = _get_probe($probe_dir, $peer, $peer_ip);
   _wait_probe($probe_dir, $peer, $peer_ip);
   my %ips;
@@ -5125,7 +5252,7 @@ sub merge_cluster {
       _push_link_foreign($new_peer1, $ips{$new_peer1}, $ips{$new_peer2}, $ip_path);
     }
   }
-  system("rm -rf $probe_dir");
+  system("rm", "-rf", "--", $probe_dir);
 }
 
 sub leave_cluster {
@@ -5534,7 +5661,7 @@ sub _fetch_transitive_peers {
   my @peers = get_total_peers();
   my @old_peers;
   my $probe_dir = "$mars/probe-$real_host";
-  system("rm -rf $probe_dir");
+  system("rm", "-rf", "--", $probe_dir);
   while (scalar(@peers) > scalar(@old_peers)) {
     lprint "Current #peers: " . scalar(@peers) . "\n";
     @old_peers = @peers;
@@ -5559,7 +5686,7 @@ sub split_cluster {
   lprint "Using NEW $cmd without ssh\n";
   # end_deprecated_code
   my $probe_dir = _fetch_transitive_peers();
-  system("rm -rf $probe_dir");
+  system("rm", "-rf", "--", $probe_dir);
   lprint "IPS:\n";
   my @peers = get_total_peers();
   foreach my $peer (@peers) {
@@ -5590,7 +5717,7 @@ sub split_cluster {
   }
   if ($nr <= 1) {
     lprint "Nothing to do: there are only $nr group(s)\n";
-    system("rm -rf $probe_dir");
+    system("rm", "-rf", "--", $probe_dir);
     return;
   }
 
@@ -5598,7 +5725,7 @@ sub split_cluster {
   unless ($dry_run) {
     my $ips_backup = "$backup_dir/ips-backup";
     lprint "Phase 0: create backup at $ips_backup\n";
-    system("mkdir -p $ips_backup") and ldie "Cannot create '$ips_backup'\n";
+    system("mkdir", "-p", "--", $ips_backup) and ldie "Cannot create '$ips_backup'\n";
     system("cp -a $mars/ips/* $ips_backup/");
   }
 
@@ -5641,7 +5768,7 @@ sub split_cluster {
     }
   }
   finish_links();
-  system("rm -rf $probe_dir");
+  system("rm", "-rf", "--", $probe_dir);
   _reset_resources();
 }
 
@@ -6027,14 +6154,14 @@ sub link_purge_global {
     my $stamp = get_link_stamp($leftlink);
     next unless $stamp + 3600 * $keep_backup_hours < $start_time;
     lprint "  unlink '$leftlink'\n" if $verbose;
-    system("rm -rf $leftlink");
+    system("rm", "-rf", "--", $leftlink);
   }
   # remove any left-over probe dirs
   my $probe_glob = "$mars/probe-*";
   foreach my $path (raw_glob($probe_glob)) {
     my $age = get_link_stamp($path);
     next unless ($age < $min_time);
-    system("rm -rf $path");
+    system("rm", "-rf", "--", $path);
   }
   # remove any left-over systemd generator temporaries
   my $script_dir = "$etc_marsadm/$generated_scripts_subdir";
@@ -6043,7 +6170,7 @@ sub link_purge_global {
     foreach my $leftlink (raw_glob($glob)) {
       my $mtime = get_link_stamp($leftlink);
       if ($mtime) {
-	system("touch -h -d \@0 \"$leftlink\"");
+	system("touch", "-h", "-d", "\@0", $leftlink);
 	next;
       }
       unlink($leftlink);
@@ -6404,7 +6531,7 @@ sub autoclean_any {
     }
     if ($force && !$dry_run) {
       lprint "FULLY AUTOCLEANING $resdir remains after $after_days days...\n";
-      system("rm -rf $resdir") unless $dry_run;
+      system("rm", "-rf", "--", $resdir) unless $dry_run;
     } else {
       lprint "WOULD autoclean $resdir FULLY via rm -rf after $after_days days\n" if $verbose;
     }
@@ -6417,7 +6544,7 @@ sub autoclean_any {
   my $probe_dir = "$mars/probe-$real_host";
   my $probe_dir_old = "$probe_dir.old";
   if (-d $probe_dir_old) {
-    system("rm -rf $probe_dir_old");
+    system("rm", "-rf", "--", $probe_dir_old);
   } elsif (-d $probe_dir) {
     my $age = get_stamp($probe_dir);
     if ($age < $limit_stamp) {
@@ -6667,7 +6794,7 @@ sub _primary_res {
   } else {
     my $last_lnk = "$mars/resource-$res/userspace/last-primary";
     my $prev_lnk = "$mars/resource-$res/userspace/prev-primary";
-    system("mv -f $last_lnk $prev_lnk");
+    system("mv", "-f", "--", $last_lnk, $prev_lnk);
     set_link($new, $last_lnk);
   }
   lprint "designated primary changed from '$old' to '$new'\n";
@@ -6806,23 +6933,27 @@ sub primary_phase0b {
   # in the _hope_ that the umount will succeed, and the
   # open-count will then go down to zero, hopefully somewhen.
   my $watch = "$mars/resource-$res/systemd-want";
-  my $action = "";
+  my $action = undef;
   if (link_exists($watch)) {
-    $action = "system(\"touch -h $watch\");";
     my $response_path = "$mars/resource-$res/userspace/systemd-status-stop-$old";
-    $action .= "\$action_status = get_link(\"$response_path\");";
-    my $msg = "systemctl stop on peer $old: status=\$action_status\n";
-    $action .= "ldie \"$msg\" if \$action_status;";
+    $action = sub {
+      system("touch", "-h", "--", $watch);
+      my $action_status = get_link($response_path);
+      lprint "systemctl stop on peer $old: status=$action_status\n" if $action_status;
+      return $action_status;
+    };
   }
   # try to compensate failures by systemd restart
   my $compensation = undef;
   if ($old ne "(none)") {
-    $compensation = "lprint \"Restarting '$res' on '$old'\n\"; ";
-    $compensation .= "_primary_res(\"$res\", \"$old\", \"(none)\"); ";
-    $compensation .= "set_systemd_want_phase1(\"$cmd\", \"$res\", \"$old\"); ";
-    $compensation .= "finish_links(); ";
-    $compensation .= "_trigger(3); ";
-    $compensation .= "lprint \"Triggered systemd at '$old'.\n\";";
+    $compensation = sub {
+      lprint "Restarting '$res' on '$old'\n";
+      _primary_res($res, $old, "(none)");
+      set_systemd_want_phase1($cmd, $res, $old);
+      finish_links();
+      _trigger(3);
+      lprint "Triggered systemd at '$old'.\n";
+    };
   }
   check_status($cmd, $res, "open-count", 0, 1, undef, undef, $old, $action, $compensation);
   return 0;
@@ -10791,7 +10922,7 @@ foreach my $arg (@ARGV) {
     next;
   } elsif ($arg =~ m/--backup-dir\s*=\s*(\/[^\s\\:;|<>]+)/) {
     $backup_dir = $1;
-    system("mkdir -p $backup_dir") and ldie "Cannot create backup directory '$backup_dir'\n";
+    system("mkdir", "-p", "--", $backup_dir) and ldie "Cannot create backup directory '$backup_dir'\n";
     next;
   } elsif ($arg =~ m/--ip(-(.*?))?\s*=\s*([0-9.:\[\]]+)/) {
     my $peer = $2;
