@@ -206,6 +206,12 @@ extern int _mars_recv_cmd(struct mars_socket *msock, struct mars_cmd *cmd, int l
 
 #define MARS_NET_MREF_DATA_MAX (PAGE_SIZE)
 
+/* Upper bound for variable-length strings received from the network.
+ * Paths and names are far below this; it only exists to prevent
+ * remote peers from driving huge kernel allocations.
+ */
+#define MARS_NET_STRING_MAX (64 * 1024)
+
 extern int mars_send_mref(struct mars_socket *msock, struct mref_object *mref, bool cork);
 extern int mars_recv_mref(struct mars_socket *msock, struct mref_object *mref, struct mars_cmd *cmd);
 extern int mars_send_cb(struct mars_socket *msock, struct mref_object *mref, bool cork);
