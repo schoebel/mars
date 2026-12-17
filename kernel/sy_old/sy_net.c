@@ -90,6 +90,19 @@ int mars_send_dent_list(struct mars_global *global, struct mars_socket *sock)
 }
 EXPORT_SYMBOL_GPL(mars_send_dent_list);
 
+static
+bool _valid_dent_timestamps(struct mars_dent *dent)
+{
+	if (!lamport_time_is_valid(&dent->new_stat.atime) ||
+	    !lamport_time_is_valid(&dent->new_stat.mtime) ||
+	    !lamport_time_is_valid(&dent->new_stat.ctime))
+		return false;
+	protect_lamport_time(&dent->new_stat.atime);
+	protect_lamport_time(&dent->new_stat.mtime);
+	protect_lamport_time(&dent->new_stat.ctime);
+	return true;
+}
+
 int mars_recv_dent_list(struct mars_global *global, struct mars_socket *sock)
 {
 	struct list_head *anchor;
@@ -109,6 +122,12 @@ int mars_recv_dent_list(struct mars_global *global, struct mars_socket *sock)
 		status = mars_recv_struct(sock, dent, mars_dent_meta);
 		if (status <= 0) {
 			mars_free_dent(NULL, dent);
+			goto done;
+		}
+		if (unlikely(!_valid_dent_timestamps(dent))) {
+			MARS_WRN("invalid timestamps in received dent list\n");
+			mars_free_dent(NULL, dent);
+			status = -EINVAL;
 			goto done;
 		}
 		if (dent->d_proto >= 2) {

@@ -1444,8 +1444,16 @@ int _mars_recv_cmd(struct mars_socket *msock, struct mars_cmd *cmd, int line)
 	if (status >= 0) {
 		msock->s_remote_proto_level = cmd->cmd_proto;
 		msock->s_common_proto_level = min(cmd->cmd_proto, MARS_PROTO_LEVEL);
-		if (cmd->cmd_stamp.tv_sec)
+		if (cmd->cmd_stamp.tv_sec || cmd->cmd_stamp.tv_nsec) {
+			if (unlikely(!lamport_time_is_valid(&cmd->cmd_stamp))) {
+				MARS_WRN("#%d invalid lamport timestamp %lld.%09ld\n",
+					 msock->s_debug_nr,
+					 (s64)cmd->cmd_stamp.tv_sec,
+					 cmd->cmd_stamp.tv_nsec);
+				return -EINVAL;
+			}
 			set_lamport_nonstrict(&cmd->cmd_stamp);
+		}
 	}
 	return status;
 }

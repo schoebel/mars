@@ -200,15 +200,26 @@ bool _protect_lamport_time(struct lamport_clock *clock,
 			   struct lamport_time *check)
 {
 	struct lamport_time limit;
+	bool bad = false;
 	bool res = false;
 
-	get_real_lamport(&limit);
-	limit.tv_sec += max_lamport_future;
-	if (unlikely(check->tv_sec >= limit.tv_sec)) {
+	if (unlikely(!check))
+		return false;
+	if (unlikely(!lamport_time_is_valid(check))) {
+		bad = true;
+	} else {
+		get_real_lamport(&limit);
+		limit.tv_sec += max_lamport_future;
+		if (unlikely(check->tv_sec >= limit.tv_sec))
+			bad = true;
+	}
+	if (unlikely(bad)) {
 		down_write(&clock->lamport_sem);
 		lamport_time_add_ns(&clock->lamport_stamp, 1);
 		lamport_time_add_ns(&clock->lamport_stamp, 1);
 		memcpy(check, &clock->lamport_stamp, sizeof(*check));
+		get_real_lamport(&limit);
+		limit.tv_sec += max_lamport_future;
 		if (unlikely(check->tv_sec > limit.tv_sec))
 			max_lamport_future += check->tv_sec - limit.tv_sec;
 		up_write(&clock->lamport_sem);
