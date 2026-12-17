@@ -1141,7 +1141,7 @@ int _desc_recv_item(struct mars_socket *msock, void *data, const struct mars_des
 		status = mars_recv_raw(msock, &len, sizeof(len), sizeof(len));
 		if (unlikely(status < 0))
 			goto done;
-		if (unlikely(len < 0 || len > KMALLOC_MAX_SIZE)) {
+		if (unlikely(len < 0 || len > MARS_NET_STRING_MAX)) {
 			MARS_ERR("#%d bad string alloc size %d\n",
 				 msock->s_debug_nr, len);
 			status = -EOVERFLOW;
@@ -1628,6 +1628,16 @@ int mars_recv_mref(struct mars_socket *msock, struct mref_object *mref, struct m
 
 	/* Data compression at transport level.
 	 */
+	if (unlikely(cmd->cmd_compr_flags && cmd->cmd_compr_len &&
+		     (cmd->cmd_compr_len < 0 ||
+		      cmd->cmd_compr_len > ref_len ||
+		      cmd->cmd_compr_len > MARS_NET_MREF_DATA_MAX))) {
+		MARS_WRN("#%d bad compr_len=%d ref_len=%d\n",
+			 msock->s_debug_nr,
+			 cmd->cmd_compr_len, ref_len);
+		status = -EINVAL;
+		goto done;
+	}
 	if (cmd->cmd_compr_flags && cmd->cmd_compr_len) {
 		void *decompr_buf;
 
