@@ -1346,6 +1346,17 @@ int desc_recv_struct(struct mars_socket *msock, void *data, const struct meta *m
 			status = -ENOMSG;
 			goto err;
 		}
+		/* Never trust the meta length from the network: the
+		 * buffer below is a single page, and anything shorter
+		 * than the cache header cannot be parsed safely.
+		 */
+		if (unlikely(header.h_meta_len < (int)sizeof(struct mars_desc_cache) ||
+			     header.h_meta_len > (int)PAGE_SIZE)) {
+			MARS_WRN("#%d called from line %d bad meta length %d\n",
+				 msock->s_debug_nr, line, header.h_meta_len);
+			status = -EMSGSIZE;
+			goto err;
+		}
 
 		mc = brick_block_alloc(0, PAGE_SIZE);
 		if (unlikely(!mc)) {
