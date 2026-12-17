@@ -292,6 +292,25 @@ int server_io(struct server_brick *brick, struct mars_socket *sock, struct mars_
 		goto done;
 	}
 
+	/* MARS uses a pull model: a server only serves read requests
+	 * from remote peers.  Remote writes could corrupt the connected
+	 * brick's data or logfile.
+	 */
+	if (unlikely(mref->ref_flags & (MREF_WRITE | MREF_MAY_WRITE))) {
+		MARS_ERR("#%d rejected remote write MREF\n",
+			 sock->s_debug_nr);
+		status = -EPERM;
+		mars_free_mref(mref);
+		goto done;
+	}
+	if (unlikely(mref->ref_pos < 0)) {
+		MARS_ERR("#%d rejected negative MREF position %lld\n",
+			 sock->s_debug_nr, (long long)mref->ref_pos);
+		status = -EINVAL;
+		mars_free_mref(mref);
+		goto done;
+	}
+
 	if (!mref_a->first_data) {
 		mref_a->first_data = mref->ref_data;
 		mref_a->first_len = mref->ref_len;
@@ -424,41 +443,239 @@ void _stop_bio(struct server_brick *brick, struct mars_brick *bio_brick)
 	}
 }
 
+#define MARS_SERVER_PATH_MAX 512
+
+/* Lexical validation of a remote-supplied path.
+ * Only canonical absolute paths with a restricted character set and
+ * without ".", ".." or empty components are accepted.  This prevents
+ * remote peers from escaping the /mars tree via path traversal.
+ */
+static
+bool _server_path_segment_ok(const char *path, int len,
+			     const char *prefix, bool allow_trailing_slash)
+{
+	int prefix_len;
+	int i;
+	int comp_start;
+
+	if (!path || len <= 0 || len >= MARS_SERVER_PATH_MAX)
+		return false;
+	if (path[0] != '/')
+		return false;
+	if (prefix) {
+		prefix_len = strlen(prefix);
+		if (len < prefix_len || memcmp(path, prefix, prefix_len))
+			return false;
+		if (len > prefix_len && path[prefix_len] != '/')
+			return false;
+	}
+	if (!allow_trailing_slash && path[len - 1] == '/')
+		return false;
+	i = 1;
+	while (i < len) {
+		if (path[i] == '/' || path[i] == '.')
+			return false;
+		comp_start = i;
+		while (i < len && path[i] != '/') {
+			unsigned char c = path[i];
+
+			/* No '%' either: CMD_CONNECT passes the path as
+			 * a printf-style format string to make_brick_all().
+			 */
+			if (!((c >= 'a' && c <= 'z') ||
+			      (c >= 'A' && c <= 'Z') ||
+			      (c >= '0' && c <= '9') ||
+			      c == '-' || c == '_' || c == '.' ||
+			      c == ':' || c == '+' || c == '@' || c == ','))
+				return false;
+			i++;
+			if (i - comp_start > 127)
+				return false;
+		}
+		if (i < len)
+			i++; /* skip '/' */
+	}
+	return true;
+}
+
+static
+bool _server_path_ok(const char *path, const char *prefix,
+		     bool allow_trailing_slash)
+{
+	size_t len;
+
+	if (!path)
+		return false;
+	len = strlen(path);
+	if (len <= 0 || len >= MARS_SERVER_PATH_MAX)
+		return false;
+	return _server_path_segment_ok(path, (int)len, prefix,
+				       allow_trailing_slash);
+}
+
+static
+bool _server_path_under_mars(const char *path, bool allow_root)
+{
+	if (!_server_path_ok(path, "/mars", false))
+		return false;
+	if (!allow_root && !strcmp(path, "/mars"))
+		return false;
+	return true;
+}
+
+static
+bool _server_peer_id_ok(const char *id)
+{
+	int len;
+	int i;
+
+	if (!id)
+		return false;
+	len = strlen(id);
+	if (len <= 0 || len > 63)
+		return false;
+	for (i = 0; i < len; i++) {
+		unsigned char c = id[i];
+
+		if ((c >= 'a' && c <= 'z') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') ||
+		    c == '_' ||
+		    (i > 0 && c == '-'))
+			continue;
+		return false;
+	}
+	return true;
+}
+
+/* CMD_CONNECT may only address a data or log brick of a resource. */
+static
+bool _server_connect_path_ok(const char *path)
+{
+	const char *res;
+	const char *slash;
+	const char *name;
+	int name_len;
+
+	if (!_server_path_under_mars(path, false))
+		return false;
+	if (strncmp(path, "/mars/resource-", 15))
+		return false;
+	res = path + 15;
+	slash = strchr(res, '/');
+	if (!slash || slash == res)
+		return false;
+	if (strchr(slash + 1, '/'))
+		return false;
+	name = slash + 1;
+	name_len = strlen(name);
+	if (name_len > 5 && !strncmp(name, "data-", 5))
+		return true;
+	if (name_len > 4 && !strncmp(name, "log-", 4))
+		return true;
+	return false;
+}
+
+/* CMD_GETENTS accepts a '|'-separated list of directories below /mars. */
+static
+bool _server_dent_path_list_ok(const char *list)
+{
+	const char *start;
+	size_t total = 0;
+
+	if (!list)
+		return true;
+	start = list;
+	for (;;) {
+		const char *end = strchr(start, '|');
+		size_t len = end ? (size_t)(end - start) : strlen(start);
+
+		if (len == 0 || len >= MARS_SERVER_PATH_MAX)
+			return false;
+		if (!_server_path_segment_ok(start, (int)len, "/mars", true))
+			return false;
+		total += len + 1;
+		if (total > 65536)
+			return false;
+		if (!end)
+			break;
+		start = end + 1;
+		if (!*start)
+			return false;
+	}
+	return true;
+}
+
+static
+bool _server_push_source_ok(const char *src)
+{
+	const char *p;
+	int len;
+	int i;
+
+	if (!src || !*src)
+		return false;
+	len = strlen(src);
+	if (len >= MARS_SERVER_PATH_MAX)
+		return false;
+	for (i = 0; i < len; i++) {
+		unsigned char c = src[i];
+
+		if (c < 0x21 || c >= 0x7f || c == '%')
+			return false;
+	}
+	if (src[0] == '/') {
+		if (_server_path_under_mars(src, false))
+			return true;
+		if (_server_path_ok(src, "/dev", false))
+			return strcmp(src, "/dev") != 0;
+		return false;
+	}
+	/* Relative symlink payloads (IPs, ".deleted", aliases) must not
+	 * contain traversal components.
+	 */
+	p = src;
+	for (;;) {
+		const char *slash = strchr(p, '/');
+		size_t comp_len = slash ? (size_t)(slash - p) : strlen(p);
+
+		if ((comp_len == 1 && p[0] == '.') ||
+		    (comp_len == 2 && p[0] == '.' && p[1] == '.'))
+			return false;
+		if (!slash)
+			break;
+		p = slash + 1;
+	}
+	return true;
+}
+
 static
 bool server_check_switch(struct server_brick *brick, const char *path)
 {
-	char base[128];
-	int i = 0;
-	int parts = 3;
+	char *res_path;
+	char *slash;
 	bool res = false;
 
-	if (brick->need_detach) {
+	if (brick->need_detach)
 		goto done;
-	}
-	if (brick->switch_path) {
-		goto check;
-	}
-	for (;;) {
-		char c = path[i];
-
-		base[i] = c;
-		if (!c) {
+	if (!brick->switch_path) {
+		if (!_server_connect_path_ok(path))
+			goto done;
+		res_path = brick_strdup(path);
+		if (!res_path)
+			goto done;
+		slash = strchr(res_path + 6, '/');
+		if (!slash) {
+			brick_string_free(res_path);
 			goto done;
 		}
-		i++;
-		if (i >= sizeof(base) - 32) {
+		*slash = '\0';
+		brick->switch_path = path_make("%s/todo-%s/attach",
+					       res_path, my_id());
+		brick_string_free(res_path);
+		if (!brick->switch_path)
 			goto done;
-		}
-		if (c == '/' &&
-		    --parts <= 0) {
-			break;
-		}
 	}
-	sprintf(base + i,
-		"todo-%s/attach",
-		my_id());
-	brick->switch_path = brick_strdup(base);
- check:
 	res = _check_switch(brick->switch_path) != 0;
 	brick->need_detach = !res;
  done:
@@ -600,6 +817,12 @@ int handler_thread(void *data)
 			const char *path = cmd.cmd_str1 ? cmd.cmd_str1 : "/mars";
 			int max_retry = dent_retry;
 
+			if (unlikely(!_server_dent_path_list_ok(path))) {
+				MARS_ERR("#%d rejected invalid GETENTS path '%s'\n",
+					 sock->s_debug_nr, path);
+				status = -EPERM;
+				goto clean;
+			}
 			while (atomic_read(&running_dent) >= dent_limit) {
 				if (max_retry-- <= 0) {
 					MARS_DBG("#%d dent limit reached\n", sock->s_debug_nr);
@@ -674,6 +897,12 @@ int handler_thread(void *data)
 			CHECK_PTR(path, err);
 			CHECK_PTR_NULL(_bio_brick_type, err);
 
+			if (unlikely(!_server_connect_path_ok(path))) {
+				MARS_ERR("#%d rejected invalid connect path '%s'\n",
+					 sock->s_debug_nr, path);
+				status = -EPERM;
+				goto err;
+			}
 			/* prevent any double connects */
 			if (brick->conn_brick) {
 				status = -EEXIST;
@@ -768,16 +997,16 @@ int handler_thread(void *data)
 			break;
 		case CMD_PUSH_LINK:
 		{
-			/* TODO: better security
-			 */
 			status = 0;
 			if (unlikely(!cmd.cmd_str1 || !cmd.cmd_str2))
 				break;
-			/* Confine to /mars/ and /dev/ */
-			if (unlikely(strncmp(cmd.cmd_str2, "/mars/", 6) ||
-				     (cmd.cmd_str1[0] == '/' &&
-				      strncmp(cmd.cmd_str1, "/mars/", 6) &&
-				      strncmp(cmd.cmd_str1, "/dev/", 5)))) {
+			/* Confine to canonical paths below /mars, and /dev
+			 * for absolute symlink targets.
+			 */
+			if (unlikely(!_server_path_under_mars(cmd.cmd_str2, false) ||
+				     !_server_push_source_ok(cmd.cmd_str1) ||
+				     (!strncmp(cmd.cmd_str2, "/mars/ips/ip-", 13) &&
+				      !_server_peer_id_ok(cmd.cmd_str2 + 13)))) {
 				MARS_ERR("Invalid push attempt '%s' -> '%s'\n",
 					 cmd.cmd_str2,
 					 cmd.cmd_str1);
@@ -808,6 +1037,16 @@ int handler_thread(void *data)
 		{
 			struct kstat probe;
 
+			if (unlikely(!cmd.cmd_str1 || !cmd.cmd_str2 ||
+				     !_server_peer_id_ok(cmd.cmd_str1) ||
+				     !_server_path_under_mars(cmd.cmd_str2, false))) {
+				MARS_ERR("#%d rejected invalid PUSH_CHECK attempt '%s' -> '%s'\n",
+					 sock->s_debug_nr,
+					 SAFE_STR(cmd.cmd_str1),
+					 SAFE_STR(cmd.cmd_str2));
+				status = -EPERM;
+				break;
+			}
 			status = mars_stat(cmd.cmd_str2, &probe, true);
 			if (status < 0) {
 				invalidate_user_cache();
@@ -1356,7 +1595,13 @@ static int port_thread(void *data)
 		brick->port_nr = cookie->port_nr;
 		memcpy(&brick->handler_socket, &handler_socket, sizeof(struct mars_socket));
 
-		/* TODO: check authorization.
+		/* Command-level authorization is enforced in
+		 * handler_thread() and server_io(): remote paths are
+		 * confined to canonical /mars paths, CMD_CONNECT is
+		 * limited to resource data/log bricks and gated by the
+		 * local attach switch, and remote MREF requests can only
+		 * read.  Peer authentication is outside the current
+		 * protocol and tracked separately.
 		 */
 
 		brick->power.button = true;
